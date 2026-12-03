@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monitor de Sargazo – Caribe Mexicano</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<style>
+  :root{--bg:#f6f8fa;--card:#fff;--tx:#17252a;--ac:#0b7a75;--bd:#d6dde2}
+  @media (prefers-color-scheme:dark){:root{--bg:#10181c;--card:#18242a;--tx:#e6eef0;--ac:#3cc5bd;--bd:#2c3d45}}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--tx);display:flex;height:100vh}
+  aside{width:320px;padding:16px;overflow:auto;background:var(--card);border-right:1px solid var(--bd)}
+  #map{flex:1}
+  h1{font-size:1.2rem;margin:0 0 4px;color:var(--ac)}
+  h2{font-size:.95rem;margin:18px 0 6px}
+  p,li{font-size:.85rem;line-height:1.4}
+  a{color:var(--ac)}
+  input,select,button{font:inherit;padding:6px;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--tx);width:100%;margin-bottom:6px}
+  button{background:var(--ac);color:#fff;border:0;cursor:pointer}
+  ul{padding-left:18px;margin:0}
+  .leyenda{background:var(--card);color:var(--tx);padding:8px 10px;border-radius:8px;border:1px solid var(--bd);font-size:.8rem;line-height:1.6}
+  .leyenda i{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:6px;vertical-align:middle}
+  .fila{display:flex;gap:4px}.fila input,.fila select{min-width:0}
+  .fila label{flex:1;font-size:.75rem}
+  li .x{cursor:pointer;color:#d7301f}
+  button.mini{background:transparent;color:var(--ac);border:1px solid var(--ac)}
+  @media (max-width:700px){body{flex-direction:column-reverse}aside{width:100%;height:45vh}}
+</style>
+</head>
+<body>
+<aside>
+  <h1> Monitoreo de Sargazo</h1>
+  <p>Caribe Mexicano · Sentinel (Copernicus) + datos manuales</p>
+
+  <h2>Fecha de imagen Sentinel</h2>
+  <input type="date" id="fecha">
+  <select id="modo">
+    <option value="fai" selected>Detección de sargazo (FAI)</option>
+    <option value="color">Color real</option>
+    <option value="usf">Mapa USF (FAD Multi-Sensor 1 km)</option>
+  </select>
+  <button id="aplicar">Actualizar imagen</button>
+  <p id="aviso"></p>
+  <div id="calib" style="display:none">
+    <h2>Calibrar alineación USF</h2>
+    <div class="fila"><label>Norte<input id="cN" type="number" step="0.05"></label><label>Sur<input id="cS" type="number" step="0.05"></label></div>
+    <div class="fila"><label>Oeste<input id="cW" type="number" step="0.05"></label><label>Este<input id="cE" type="number" step="0.05"></label></div>
+    <p>Cambia un valor y presiona Enter: la imagen se mueve al instante. Cuando coincida con la costa, copia los 4 números en <code>USF_B</code> en el código.</p>
+  </div>
+
+  <h2>Conglomerados registrados</h2>
+  <ul id="lista"></ul>
+
+  <p id="actualizado"></p>
+
+  <h2>Universidad del Sur de Florida (USF)</h2>
+  <p>Mapas SaWS con píxeles de sargazo (AFAI):<br>
+  <a href="https://optics.marine.usf.edu/projects/saws.html" target="_blank" rel="noopener">optics.marine.usf.edu/projects/saws.html</a></p>
+
+  <h2>Boletín diario SEMAR</h2>
+  <p>Instituto Oceanográfico del Golfo y Mar Caribe. Pega abajo el enlace de la imagen del boletín del día:</p>
+  <input id="semarUrl" placeholder="https://…/boletin.jpg">
+  <button id="verBoletin">Mostrar boletín</button>
+  <img id="boletin" alt="" style="width:100%;display:none;border-radius:6px">
+  <p><a href="https://www.gob.mx/semar" target="_blank" rel="noopener">Buscar boletín en gob.mx/semar</a></p>
+</aside>
+<div id="map"></div>
+
+<script>
+/* =====================  CONFIGURACIÓN (edita aquí)  ===================== */
+
+// 1) Tu ID de instancia de Copernicus Data Space (Sentinel Hub).
+//    Se crea gratis en https://dataspace.copernicus.eu → Dashboard → Configuration Utility.
+const SENTINEL_INSTANCE_ID = "7971ef99-6ad1-44d8-9f9a-1362339c262e";
+// Nombre de la capa dentro de tu configuración (ej. "TRUE_COLOR" o una capa de índice de algas/FAI)
+const SENTINEL_LAYER = "TRUE_COLOR";
+
+// Detección de sargazo con el índice FAI (Floating Algae Index) usando Sentinel-2.
+// FAI = NIR - línea base entre ROJO y SWIR. El sargazo flotante da valores altos.
+// Ajusta UMBRAL_BAJO / UMBRAL_ALTO según lo que veas (dependen de la atmósfera y el brillo del mar).
+const UMBRAL_BAJO = 0.005;  // arriba de esto: sargazo disperso (amarillo)
+const UMBRAL_ALTO = 0.045;  // arriba de esto: sargazo denso (rojo)
+const EVALSCRIPT_FAI = `//VERSION=3
+function setup(){return{input:["B02","B03","B04","B08","B11","dataMask"],output:{bands:4}};}
+function evaluatePixel(s){
+  var ndwi = (s.B03 - s.B08) / (s.B03 + s.B08 + 0.0001);
+  // 1. Bloquea nubes (B02 azul alto), sombras/aerosoles (B11) y tierra/rompientes (ndwi bajo)
+  if(s.dataMask==0 || s.B02>0.065 || s.B11>0.025 || s.B04>0.055 || ndwi<0.15) return [0,0,0,0];
+  // 2. El sargazo tiene "borde rojo" (NIR B08 deutlich mayor que Rojo B04 y Verde B03)
+  if(s.B08 <= s.B04 * 1.15) return [0,0,0,0];
+  var fai = s.B08-(s.B04+(s.B11-s.B04)*0.1873);
+  if(fai>${UMBRAL_ALTO}) return [0.85,0.15,0.1,1];
+  if(fai>${UMBRAL_BAJO}) return [1,0.85,0.1,0.85];
+  return [0,0,0,0];
+}`;
+
+// 2) Tabla de conglomerados: una hoja de Google Sheets publicada como CSV (ver instrucciones).
+//    Columnas: nombre, lat, lng, toneladas, radioKm (opcional), fecha
+const TABLA_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vTiiW-VFB0pv3RX1J6uVhHa9eosKlpCofh462gLfV1QURc2F-Lt04JGilogOPvPo60QCip84Bh92z28/pub?gid=0&single=true&output=csv";   // mientras diga PEGA_ se muestran 2 ejemplos
+const REFRESCO_MIN = 5;                            // cada cuántos minutos se vuelve a leer la tabla
+// Nivel (color del círculo) según toneladas. Estos cortes son ejemplos: pon los que uses tú.
+const TON_MEDIO = 100;   // desde aquí: medio (naranja)
+const TON_ALTO  = 500;   // desde aquí: alto (rojo)
+const DEMO_CSV = "nombre,lat,lng,toneladas,radioKm,fecha\nEjemplo Cancún,21.15,-86.65,600,6,2026-11-26\nEjemplo Tulum,19.80,-87.30,40,3,2026-11-26";
+/* ======================================================================== */
+
+const colores = { alto:"#d7301f", medio:"#f59e0b", bajo:"#84cc16" };
+const map = L.map("map").setView([20.3, -87.0], 8);
+
+const satelite = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  { attribution: "Esri World Imagery", maxZoom: 17 }).addTo(map);
+const calles = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+  { attribution: "© OpenStreetMap", maxZoom: 18 });
+
+// --- Capa USF alineada ---
+// Los mapas de la USF vienen en proyección rectangular (lat/lon lineales), pero Leaflet dibuja en Mercator.
+// Esta capa reproyecta la imagen fila por fila para que coincida con el mapa de abajo.
+// Límites geográficos de la imagen USF (ajústalos con el panel "Calibrar alineación").
+const USF_B = { s: 15.20, w: -89.27, n: 22.13, e: -83.17 };
+const USF_EQUIRECT = true;   // si las líneas de costa no coinciden, prueba con false
+const USFLayer = L.GridLayer.extend({
+  initialize(url, opts){
+    L.GridLayer.prototype.initialize.call(this, opts);
+    this._img = new Image();
+    this._img.onload = () => { this._ok = true; this.redraw(); };
+    this._img.onerror = () => { if (opts.alFallar) opts.alFallar(); };
+    this._img.src = url;
+  },
+  createTile(c){
+    const t = document.createElement("canvas"), n = 256; t.width = t.height = n;
+    if (!this._ok) return t;
+    const ctx = t.getContext("2d"), img = this._img, b = USF_B;
+    const W = n * Math.pow(2, c.z), kx = img.width / (b.e - b.w), ky = img.height / (b.n - b.s);
+    const lng = x => x / W * 360 - 180;
+    const lat = y => 180 / Math.PI * Math.atan(Math.sinh(Math.PI * (1 - 2 * y / W)));
+    const sx0 = (lng(c.x * n) - b.w) * kx, sx1 = (lng((c.x + 1) * n) - b.w) * kx;
+    const a = Math.max(sx0, 0), e = Math.min(sx1, img.width);
+    if (e <= a) return t;
+    const dx0 = (a - sx0) / (sx1 - sx0) * n, dx1 = (e - sx0) / (sx1 - sx0) * n;
+    for (let r = 0; r < n; r++) {
+      const sy = Math.floor((b.n - lat(c.y * n + r + 0.5)) * ky);
+      if (sy < 0 || sy >= img.height) continue;
+      ctx.drawImage(img, a, sy, e - a, 1, dx0, r, dx1 - dx0, 1);
+    }
+    return t;
+  }
+});
+
+let sentinel = null;
+function cargarSentinel(fecha, ajustar = true){
+  const aviso = document.getElementById("aviso");
+  if (SENTINEL_INSTANCE_ID.startsWith("PON_")) {
+    aviso.textContent = "Falta tu INSTANCE_ID de Copernicus (ver código). Mientras tanto se ve la imagen base.";
+    return;
+  }
+  if (sentinel) map.removeLayer(sentinel);
+  const modo = document.getElementById("modo").value;
+  document.getElementById("calib").style.display = modo === "usf" ? "block" : "none";
+  document.getElementById("leyFai").style.display = modo === "fai" ? "block" : "none";
+
+  if (modo === "usf") {
+    const [anio, mes, dia] = fecha.split("-").map(Number);
+    const doy = String(Math.floor((Date.UTC(anio, mes - 1, dia) - Date.UTC(anio, 0, 1)) / 86400000) + 1).padStart(3, "0");
+    const urlUSF = `https://optics.marine.usf.edu/subscription/multi_sensor_fusion/YUCATAN/${anio}/comp/${doy}/c${anio}${doy}${anio}${doy}.1KM.YUCATAN.1DAY.L3D.FAD.png`;
+    const lim = [[USF_B.s, USF_B.w], [USF_B.n, USF_B.e]];
+    const attr = "USF Optical Oceanography Lab (SaWS / FAD)";
+    sentinel = USF_EQUIRECT
+      ? new USFLayer(urlUSF, { opacity: 0.72, attribution: attr,
+          alFallar: () => { aviso.textContent = `No hay imagen USF para ${fecha}. Prueba otra fecha.`; } })
+      : L.imageOverlay(urlUSF, lim, { opacity: 0.72, attribution: attr });
+    sentinel.addTo(map);
+    if (ajustar) map.fitBounds(lim);
+    aviso.textContent = `USF FAD: ${fecha} (Día juliano ${doy}) · Multi-sensor 1 km.`;
+    return;
+  }
+
+  // Calcula la fecha de inicio 5 días antes para cubrir toda la costa del Caribe Mexicano
+  const fin = new Date(fecha + "T00:00:00");
+  const inicio = new Date(fin);
+  inicio.setDate(fin.getDate() - 5);
+  const fechaInicio = inicio.toISOString().split("T")[0];
+
+  sentinel = L.tileLayer.wms(`https://sh.dataspace.copernicus.eu/ogc/wms/${SENTINEL_INSTANCE_ID}`, {
+    layers: SENTINEL_LAYER, format: "image/png", transparent: true,
+    time: `${fechaInicio}/${fecha}`, maxcc: 60, priority: "leastCC",
+    ...(document.getElementById("modo").value === "fai" ? { evalscript: btoa(EVALSCRIPT_FAI) } : {}),
+    attribution: "Contiene datos Copernicus Sentinel"
+  }).addTo(map);
+  aviso.textContent = `Sentinel: mosaico del ${fechaInicio} al ${fecha} (máx. 80% nubes).`;
+
+}
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[m]));
+const norm = s => String(s).trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+const grupo = L.layerGroup().addTo(map);
+const lista = $("lista");
+let datos = [];
+
+const nivelDe = t => isNaN(t) ? "medio" : t >= TON_ALTO ? "alto" : t >= TON_MEDIO ? "medio" : "bajo";
+
+function parseCSV(t){
+  const filas = []; let f = [], c = "", q = false;
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i];
+    if (q) { if (ch === '"') { if (t[i+1] === '"') { c += '"'; i++; } else q = false; } else c += ch; }
+    else if (ch === '"') q = true;
+    else if (ch === ",") { f.push(c); c = ""; }
+    else if (ch === "\n" || ch === "\r") { if (ch === "\r" && t[i+1] === "\n") i++; f.push(c); c = ""; filas.push(f); f = []; }
+    else c += ch;
+  }
+  if (c !== "" || f.length) { f.push(c); filas.push(f); }
+  return filas;
+}
+
+function pintar(){
+  grupo.clearLayers(); lista.innerHTML = "";
+  datos.forEach(c => {
+    const nivel = nivelDe(c.ton);
+    const tons = isNaN(c.ton) ? "s/d" : c.ton.toLocaleString("es-MX") + " t";
+    L.circle([c.lat, c.lng], { radius: c.radioKm * 1000, color: colores[nivel], fillOpacity: .35 })
+     .bindPopup(`<b>${esc(c.nombre)}</b><br>Toneladas: ${tons}<br>Coordenadas: ${c.lat}, ${c.lng}<br>Fecha: ${esc(c.fecha)}`)
+     .addTo(grupo);
+    const li = document.createElement("li");
+    const a = document.createElement("a"); a.href = "#"; a.textContent = c.nombre;
+    a.onclick = e => { e.preventDefault(); map.setView([c.lat, c.lng], 11); };
+    li.append(a, ` · ${tons}`);
+    lista.appendChild(li);
+  });
+}
+
+async function cargarTabla(){
+  try {
+    let texto;
+    if (TABLA_CSV_URL.startsWith("PEGA_")) texto = DEMO_CSV;
+    else {
+      const r = await fetch(TABLA_CSV_URL, { cache: "no-store" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      texto = await r.text();
+    }
+    const filas = parseCSV(texto).filter(f => f.some(x => x.trim()));
+    const cab = filas.shift().map(norm);
+    const col = (...n) => cab.findIndex(h => n.includes(h));
+    const iN = col("nombre"), iLa = col("lat", "latitud"), iLo = col("lng", "long", "lon", "longitud"),
+          iT = col("toneladas", "ton"), iR = col("radiokm", "radio km", "radio"), iF = col("fecha");
+    if (iLa < 0 || iLo < 0) throw new Error("faltan las columnas lat y lng");
+    const num = v => parseFloat(String(v ?? "").replace(",", "."));
+    datos = filas.map(f => ({ nombre: f[iN] || "Sin nombre", lat: num(f[iLa]), lng: num(f[iLo]),
+      ton: num(f[iT]), radioKm: num(f[iR]) || 3, fecha: f[iF] || "" }))
+      .filter(c => !isNaN(c.lat) && !isNaN(c.lng));
+    pintar();
+    $("actualizado").textContent = "Tabla leída a las " + new Date().toLocaleTimeString("es-MX") + " · " + datos.length + " conglomerados";
+  } catch (e) {
+    $("actualizado").textContent = "No se pudo leer la tabla (" + e.message + "). Revisa el enlace o abre la página desde un sitio publicado (no como archivo local).";
+  }
+}
+cargarTabla();
+setInterval(cargarTabla, REFRESCO_MIN * 60000);
+
+// Leyenda de colores
+const leyenda = L.control({ position: "bottomright" });
+leyenda.onAdd = () => {
+  const d = L.DomUtil.create("div", "leyenda");
+  d.innerHTML = `<div id="leyFai"><b>Sargazo (FAI)</b><br>
+    <i style="background:#ffd91a"></i>Disperso (FAI &gt; ${UMBRAL_BAJO})<br>
+    <i style="background:#d92619"></i>Denso (FAI &gt; ${UMBRAL_ALTO})<br></div>
+    <b>Conglomerados</b><br>
+    <i style="background:${colores.alto}"></i>Alto (≥ ${TON_ALTO} t)<br>
+    <i style="background:${colores.medio}"></i>Medio (≥ ${TON_MEDIO} t)<br>
+    <i style="background:${colores.bajo}"></i>Bajo (&lt; ${TON_MEDIO} t)`;
+  return d;
+};
+leyenda.addTo(map);
+
+L.control.layers({ "Satélite": satelite, "Mapa": calles }, { "Conglomerados": grupo }).addTo(map);
+
+const hoy = new Date(); hoy.setDate(hoy.getDate() - 1);
+const f = document.getElementById("fecha");
+f.value = hoy.toISOString().slice(0,10);
+document.getElementById("aplicar").onclick = () => cargarSentinel(f.value);
+[["cN","n"],["cS","s"],["cW","w"],["cE","e"]].forEach(([id, k]) => {
+  $(id).value = USF_B[k];
+  $(id).onchange = () => {
+    const v = parseFloat($(id).value);
+    if (isNaN(v)) return;
+    USF_B[k] = v;
+    if ($("modo").value === "usf") cargarSentinel(f.value, false);
+  };
+});
+cargarSentinel(f.value);
+
+document.getElementById("verBoletin").onclick = () => {
+  const img = document.getElementById("boletin");
+  img.src = document.getElementById("semarUrl").value;
+  img.style.display = "block";
+};
+</script>
+</body>
+</html>
