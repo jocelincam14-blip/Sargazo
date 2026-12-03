@@ -47,12 +47,13 @@
     <h2>Calibrar alineación USF</h2>
     <div class="fila"><label>Norte<input id="cN" type="number" step="0.05"></label><label>Sur<input id="cS" type="number" step="0.05"></label></div>
     <div class="fila"><label>Oeste<input id="cW" type="number" step="0.05"></label><label>Este<input id="cE" type="number" step="0.05"></label></div>
-    <p>Cambia un valor y presiona Enter: la imagen se mueve al instante. Los círculos celestes son puntos de referencia (la punta de la península, Cozumel, Xcalak, Cuba): deben quedar sobre esas costas. Cuando coincida, copia los 4 números en <code>USF_B</code> en el código.</p>
+    <p>Cambia un valor y presiona Enter: la imagen se mueve al instante. Cuando coincida con la costa, copia los 4 números en <code>USF_B</code> en el código.</p>
   </div>
 
   <h2>Conglomerados registrados</h2>
   <ul id="lista"></ul>
 
+  <p id="infoFecha"></p>
   <p id="actualizado"></p>
 
   <h2>Universidad del Sur de Florida (USF)</h2>
@@ -103,6 +104,8 @@ const REFRESCO_MIN = 5;                            // cada cuántos minutos se v
 // Nivel (color del círculo) según toneladas. Estos cortes son ejemplos: pon los que uses tú.
 const TON_MEDIO = 100;   // desde aquí: medio (naranja)
 const TON_ALTO  = 500;   // desde aquí: alto (rojo)
+const FORMATO_FECHA = "dmy";        // fechas de la hoja: "dmy" = día/mes/año (México), "mdy" = mes/día/año
+const MOSTRAR_CALIBRACION = false;  // pon true para volver a ver el panel de calibración USF
 const DEMO_CSV = "nombre,lat,lng,toneladas,radioKm,fecha\nEjemplo Cancún,21.15,-86.65,600,6,2026-11-26\nEjemplo Tulum,19.80,-87.30,40,3,2026-11-26";
 /* ======================================================================== */
 
@@ -148,12 +151,7 @@ const USFLayer = L.GridLayer.extend({
   }
 });
 
-// Puntos de referencia aproximados (±0.05°) para verificar la alineación de la capa USF.
-const REFS = [
-  ["Cabo Catoche", 21.60, -87.05], ["Cozumel (punta sur)", 20.27, -86.99],
-  ["Xcalak", 18.27, -87.84], ["Cabo San Antonio (Cuba)", 21.87, -84.95]
-];
-let sentinel = null, refs = null;
+let sentinel = null;
 function cargarSentinel(fecha, ajustar = true){
   const aviso = document.getElementById("aviso");
   if (SENTINEL_INSTANCE_ID.startsWith("PON_")) {
@@ -162,8 +160,7 @@ function cargarSentinel(fecha, ajustar = true){
   }
   if (sentinel) map.removeLayer(sentinel);
   const modo = document.getElementById("modo").value;
-  document.getElementById("calib").style.display = modo === "usf" ? "block" : "none";
-  if (refs) { map.removeLayer(refs); refs = null; }
+  document.getElementById("calib").style.display = modo === "usf" && MOSTRAR_CALIBRACION ? "block" : "none";
   document.getElementById("leyFai").style.display = modo === "fai" ? "block" : "none";
 
   if (modo === "usf") {
@@ -177,9 +174,6 @@ function cargarSentinel(fecha, ajustar = true){
           alFallar: () => { aviso.textContent = `No hay imagen USF para ${fecha}. Prueba otra fecha.`; } })
       : L.imageOverlay(urlUSF, lim, { opacity: 0.72, attribution: attr });
     sentinel.addTo(map);
-    refs = L.layerGroup(REFS.map(([n, la, lo]) =>
-      L.circleMarker([la, lo], { radius: 5, color: "#00e5ff", weight: 2, fill: false })
-       .bindTooltip(n, { direction: "right", opacity: .85 }))).addTo(map);
     if (ajustar) map.fitBounds(lim);
     aviso.textContent = `USF FAD: ${fecha} (Día juliano ${doy}) · Multi-sensor 1 km.`;
     return;
@@ -206,9 +200,36 @@ const esc = s => String(s).replace(/[&<>"]/g, m => ({"&":"&amp;","<":"&lt;",">":
 const norm = s => String(s).trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 const grupo = L.layerGroup().addTo(map);
 const lista = $("lista");
-let datos = [];
+let datos = [], todos = [];
 
 const nivelDe = t => isNaN(t) ? "medio" : t >= TON_ALTO ? "alto" : t >= TON_MEDIO ? "medio" : "bajo";
+
+function aISO(txt){
+  txt = String(txt || "").trim();
+  let m = txt.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+  m = txt.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})/);
+  if (m) { const [d, mo] = FORMATO_FECHA === "dmy" ? [m[1], m[2]] : [m[2], m[1]];
+    return `${m[3]}-${mo.padStart(2, "0")}-${d.padStart(2, "0")}`; }
+  return "";
+}
+
+function aplicarFecha(){
+  const dia = $("fecha").value, info = $("infoFecha");
+  datos = todos.filter(c => !c.iso || c.iso === dia);   // sin fecha en la tabla = se muestra siempre
+  pintar();
+  info.textContent = "";
+  if (!todos.length) return;
+  const fmt = d => d.split("-").reverse().join("/");
+  if (datos.length) { info.textContent = `${datos.length} conglomerado(s) para el ${fmt(dia)}.`; return; }
+  info.append("Sin registros para esta fecha. Fechas con datos: ");
+  [...new Set(todos.map(c => c.iso).filter(Boolean))].sort().reverse().slice(0, 6).forEach((d, i) => {
+    if (i) info.append(", ");
+    const a = document.createElement("a"); a.href = "#"; a.textContent = fmt(d);
+    a.onclick = e => { e.preventDefault(); $("fecha").value = d; $("aplicar").click(); };
+    info.appendChild(a);
+  });
+}
 
 function parseCSV(t){
   const filas = []; let f = [], c = "", q = false;
@@ -256,11 +277,11 @@ async function cargarTabla(){
           iT = col("toneladas", "ton"), iR = col("radiokm", "radio km", "radio"), iF = col("fecha");
     if (iLa < 0 || iLo < 0) throw new Error("faltan las columnas lat y lng");
     const num = v => parseFloat(String(v ?? "").replace(",", "."));
-    datos = filas.map(f => ({ nombre: f[iN] || "Sin nombre", lat: num(f[iLa]), lng: num(f[iLo]),
-      ton: num(f[iT]), radioKm: num(f[iR]) || 3, fecha: f[iF] || "" }))
+    todos = filas.map(f => ({ nombre: f[iN] || "Sin nombre", lat: num(f[iLa]), lng: num(f[iLo]),
+      ton: num(f[iT]), radioKm: num(f[iR]) || 3, fecha: f[iF] || "", iso: aISO(f[iF]) }))
       .filter(c => !isNaN(c.lat) && !isNaN(c.lng));
-    pintar();
-    $("actualizado").textContent = "Tabla leída a las " + new Date().toLocaleTimeString("es-MX") + " · " + datos.length + " conglomerados";
+    aplicarFecha();
+    $("actualizado").textContent = "Tabla leída a las " + new Date().toLocaleTimeString("es-MX") + " · " + todos.length + " registros en la tabla";
   } catch (e) {
     $("actualizado").textContent = "No se pudo leer la tabla (" + e.message + "). Revisa el enlace o abre la página desde un sitio publicado (no como archivo local).";
   }
@@ -288,7 +309,8 @@ L.control.layers({ "Satélite": satelite, "Mapa": calles }, { "Conglomerados": g
 const hoy = new Date(); hoy.setDate(hoy.getDate() - 1);
 const f = document.getElementById("fecha");
 f.value = hoy.toISOString().slice(0,10);
-document.getElementById("aplicar").onclick = () => cargarSentinel(f.value);
+document.getElementById("aplicar").onclick = () => { cargarSentinel(f.value); aplicarFecha(); };
+f.onchange = aplicarFecha;
 [["cN","n"],["cS","s"],["cW","w"],["cE","e"]].forEach(([id, k]) => {
   $(id).value = USF_B[k];
   $(id).onchange = () => {
