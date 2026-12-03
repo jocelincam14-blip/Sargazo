@@ -47,7 +47,7 @@
     <h2>Calibrar alineación USF</h2>
     <div class="fila"><label>Norte<input id="cN" type="number" step="0.05"></label><label>Sur<input id="cS" type="number" step="0.05"></label></div>
     <div class="fila"><label>Oeste<input id="cW" type="number" step="0.05"></label><label>Este<input id="cE" type="number" step="0.05"></label></div>
-    <p>Cambia un valor y presiona Enter: la imagen se mueve al instante. Cuando coincida con la costa, copia los 4 números en <code>USF_B</code> en el código.</p>
+    <p>Cambia un valor y presiona Enter: la imagen se mueve al instante. Los círculos celestes son puntos de referencia (la punta de la península, Cozumel, Xcalak, Cuba): deben quedar sobre esas costas. Cuando coincida, copia los 4 números en <code>USF_B</code> en el código.</p>
   </div>
 
   <h2>Conglomerados registrados</h2>
@@ -118,7 +118,7 @@ const calles = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
 // Los mapas de la USF vienen en proyección rectangular (lat/lon lineales), pero Leaflet dibuja en Mercator.
 // Esta capa reproyecta la imagen fila por fila para que coincida con el mapa de abajo.
 // Límites geográficos de la imagen USF (ajústalos con el panel "Calibrar alineación").
-const USF_B = { s: 15.20, w: -89.27, n: 22.13, e: -83.17 };
+const USF_B = { s: 15, w: -89.5, n: 22, e: -83 };
 const USF_EQUIRECT = true;   // si las líneas de costa no coinciden, prueba con false
 const USFLayer = L.GridLayer.extend({
   initialize(url, opts){
@@ -148,7 +148,12 @@ const USFLayer = L.GridLayer.extend({
   }
 });
 
-let sentinel = null;
+// Puntos de referencia aproximados (±0.05°) para verificar la alineación de la capa USF.
+const REFS = [
+  ["Cabo Catoche", 21.60, -87.05], ["Cozumel (punta sur)", 20.27, -86.99],
+  ["Xcalak", 18.27, -87.84], ["Cabo San Antonio (Cuba)", 21.87, -84.95]
+];
+let sentinel = null, refs = null;
 function cargarSentinel(fecha, ajustar = true){
   const aviso = document.getElementById("aviso");
   if (SENTINEL_INSTANCE_ID.startsWith("PON_")) {
@@ -158,6 +163,7 @@ function cargarSentinel(fecha, ajustar = true){
   if (sentinel) map.removeLayer(sentinel);
   const modo = document.getElementById("modo").value;
   document.getElementById("calib").style.display = modo === "usf" ? "block" : "none";
+  if (refs) { map.removeLayer(refs); refs = null; }
   document.getElementById("leyFai").style.display = modo === "fai" ? "block" : "none";
 
   if (modo === "usf") {
@@ -171,6 +177,9 @@ function cargarSentinel(fecha, ajustar = true){
           alFallar: () => { aviso.textContent = `No hay imagen USF para ${fecha}. Prueba otra fecha.`; } })
       : L.imageOverlay(urlUSF, lim, { opacity: 0.72, attribution: attr });
     sentinel.addTo(map);
+    refs = L.layerGroup(REFS.map(([n, la, lo]) =>
+      L.circleMarker([la, lo], { radius: 5, color: "#00e5ff", weight: 2, fill: false })
+       .bindTooltip(n, { direction: "right", opacity: .85 }))).addTo(map);
     if (ajustar) map.fitBounds(lim);
     aviso.textContent = `USF FAD: ${fecha} (Día juliano ${doy}) · Multi-sensor 1 km.`;
     return;
